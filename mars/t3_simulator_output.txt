@@ -1,0 +1,16 @@
+Cache configuration
+  Cache size:     1024 bytes
+  Block size:     16 bytes
+  Mapping:        direct-mapped
+  Sets:           64
+  Lines per set:  1
+  Address split:  22 tag bits | 6 index bits | 4 offset bits
+  Policy:         LRU
+
+Results
+  Accesses:   256
+  Hits:       192
+  Misses:     64
+  Evictions:  0
+  Hit rate:   75.00%
+  Miss rate:  25.00%
