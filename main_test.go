@@ -45,6 +45,28 @@ func TestTraceFiles(t *testing.T) {
 	}
 }
 
+// TestL2TraceFile runs traces/l2_conflict.txt through L1 + L2.
+func TestL2TraceFile(t *testing.T) {
+	addresses, err := trace.ReadFile("traces/l2_conflict.txt")
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	levels, err := cache.NewTwoLevel(
+		cache.Config{CacheSize: 32, BlockSize: 16, Ways: 1, Policy: cache.PolicyLRU},
+		cache.Config{CacheSize: 64, BlockSize: 16, Ways: 1, Policy: cache.PolicyLRU},
+	)
+	if err != nil {
+		t.Fatalf("NewTwoLevel: %v", err)
+	}
+	for _, addr := range addresses {
+		levels.Access(addr)
+	}
+	l1, l2 := levels.L1.Stats, levels.L2.Stats
+	if l1.Hits != 1 || l1.Misses != 5 || l2.Hits != 2 || l2.Misses != 3 {
+		t.Errorf("L1 %d/%d, L2 %d/%d hits/misses; want L1 1/5, L2 2/3", l1.Hits, l1.Misses, l2.Hits, l2.Misses)
+	}
+}
+
 // TestParseAssoc checks the -assoc flag values.
 func TestParseAssoc(t *testing.T) {
 	tests := []struct {

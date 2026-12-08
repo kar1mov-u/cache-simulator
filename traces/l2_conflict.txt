@@ -1,0 +1,19 @@
+# L1 + L2: L2 rescues L1 conflict misses
+# L1: 32 B, 16 B blocks, direct-mapped -> 2 sets  (index = address bit 4)
+# L2: 64 B, 16 B blocks, direct-mapped -> 4 sets  (index = address bits 5-4)
+# 0x00 and 0x20 share L1 set 0 (they evict each other) but use L2 sets 0 and 2.
+# Run:      go run . -size 32 -block 16 -l2size 64 -v traces/l2_conflict.txt
+# Expected:  #   L1                 L2
+#            1   MISS               MISS
+#            2   MISS (evict 0x0)   MISS
+#            3   MISS (evict 0x1)   HIT
+#            4   MISS (evict 0x0)   HIT
+#            5   MISS               MISS
+#            6   HIT                -
+# L1: 1 hit / 5 misses, L2: 2 hits / 3 misses, global miss rate 3/6 = 50%
+0x00000000
+0x00000020
+0x00000000
+0x00000020
+0x00000010
+0x00000014

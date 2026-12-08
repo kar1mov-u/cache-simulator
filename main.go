@@ -6,6 +6,7 @@
 //	go run . [flags] tracefile
 //	go run . -size 32 -block 4 -assoc 1 -v traces/t1.txt
 //	go run . -sweep size -csv results/size.csv traces/loop.txt
+//	go run . -size 1024 -l2size 4096 traces/loop.txt
 package main
 
 import (
@@ -29,6 +30,9 @@ func main() {
 	var verbose bool
 	var sweepKind string
 	var csvPath string
+	var l2Size int
+	var l2Block int
+	var l2AssocText string
 
 	flag.IntVar(&cacheSize, "size", 1024, "cache size in bytes (power of 2)")
 	flag.IntVar(&blockSize, "block", 16, "block size in bytes (power of 2)")
@@ -37,6 +41,9 @@ func main() {
 	flag.BoolVar(&verbose, "v", false, "verbose: print the details of every access")
 	flag.StringVar(&sweepKind, "sweep", "", `run many settings, changing one: "size", "block" or "assoc"`)
 	flag.StringVar(&csvPath, "csv", "", "with -sweep: also save the results to this CSV file")
+	flag.IntVar(&l2Size, "l2size", 0, "L2 cache size in bytes (power of 2); 0 = no L2")
+	flag.IntVar(&l2Block, "l2block", 0, "L2 block size in bytes (power of 2); 0 = same as -block")
+	flag.StringVar(&l2AssocText, "l2assoc", "1", `L2 lines per set: 1, 2, 4, ... or "full"`)
 	flag.Usage = printUsage
 	flag.Parse()
 
@@ -48,6 +55,12 @@ func main() {
 
 	if csvPath != "" && sweepKind == "" {
 		exitWithError(errors.New("-csv only works together with -sweep"))
+	}
+	if l2Size != 0 && sweepKind != "" {
+		exitWithError(errors.New("-sweep does not support an L2 cache, leave out -l2size"))
+	}
+	if l2Size < 0 {
+		exitWithError(errors.New("L2 cache size must be positive"))
 	}
 
 	// 2. Build the cache. cache.New checks that the settings make sense.
@@ -82,16 +95,39 @@ func main() {
 		return
 	}
 
-	// 4b. Normal mode: send every address to the cache, in order, and print the results.
-	printConfig(c, cacheSize, blockSize)
+	// 4b. Two-level mode: L1 + L2.
+	if l2Size != 0 {
+		l2Ways, err := parseAssoc(l2AssocText)
+		if err != nil {
+			exitWithError(errors.New("L2: " + err.Error()))
+		}
+		if l2Block == 0 {
+			l2Block = blockSize
+		}
+		l2Config := cache.Config{
+			CacheSize: l2Size,
+			BlockSize: l2Block,
+			Ways:      l2Ways,
+			Policy:    config.Policy,
+		}
+		levels, err := cache.NewTwoLevel(config, l2Config)
+		if err != nil {
+			exitWithError(err)
+		}
+		runTwoLevel(levels, config, l2Config, addresses, verbose)
+		return
+	}
+
+	// 4c. Normal mode: send every address to the cache, in order, and print the results.
+	printConfig("Cache configuration", c, cacheSize, blockSize)
 
 	if verbose {
-		printAccessHeader()
+		printAccessHeader(false)
 	}
 	for i, addr := range addresses {
 		result := c.Access(addr)
 		if verbose {
-			printAccess(c, i+1, result)
+			printAccess(c, i+1, result, "")
 		}
 	}
 
@@ -99,7 +135,45 @@ func main() {
 		fmt.Println()
 		fmt.Println("no addresses in trace file, nothing to simulate")
 	}
-	printStats(c.Stats)
+	printStats("Results", c.Stats)
+}
+
+// runTwoLevel sends every address through L1 and L2 and prints the results.
+// The verbose table shows the address split of L1, plus one extra column
+// with what happened in L2 ("-" when L1 hit, so L2 was not asked).
+func runTwoLevel(levels *cache.TwoLevel, l1Config cache.Config, l2Config cache.Config,
+	addresses []uint32, verbose bool) {
+
+	printConfig("L1 cache configuration", levels.L1, l1Config.CacheSize, l1Config.BlockSize)
+	fmt.Println()
+	printConfig("L2 cache configuration", levels.L2, l2Config.CacheSize, l2Config.BlockSize)
+
+	if verbose {
+		printAccessHeader(true)
+	}
+	for i, addr := range addresses {
+		result := levels.Access(addr)
+		if verbose {
+			l2Text := "-"
+			if result.L2Used {
+				l2Text = outcomeText(result.L2)
+			}
+			printAccess(levels.L1, i+1, result.L1, l2Text)
+		}
+	}
+
+	if len(addresses) == 0 {
+		fmt.Println()
+		fmt.Println("no addresses in trace file, nothing to simulate")
+	}
+	printStats("L1 results", levels.L1.Stats)
+	printStats("L2 results (local: only L1 misses reach L2)", levels.L2.Stats)
+
+	fmt.Println()
+	fmt.Println("Whole hierarchy")
+	fmt.Printf("  Accesses:             %d\n", levels.L1.Stats.Accesses)
+	fmt.Printf("  Went to main memory:  %d (missed in L1 and L2)\n", levels.L2.Stats.Misses)
+	fmt.Printf("  Global miss rate:     %.2f%%\n", levels.GlobalMissRate())
 }
 
 // parseAssoc turns the -assoc text into a number of ways (lines per set).
@@ -132,8 +206,8 @@ func exitWithError(err error) {
 }
 
 // printConfig prints the cache settings and how an address is split.
-func printConfig(c *cache.Cache, cacheSize int, blockSize int) {
-	fmt.Println("Cache configuration")
+func printConfig(title string, c *cache.Cache, cacheSize int, blockSize int) {
+	fmt.Println(title)
 	fmt.Printf("  Cache size:     %d bytes\n", cacheSize)
 	fmt.Printf("  Block size:     %d bytes\n", blockSize)
 	fmt.Printf("  Mapping:        %s\n", mappingName(c))
@@ -156,22 +230,23 @@ func mappingName(c *cache.Cache) string {
 }
 
 // printAccessHeader prints the column titles for the verbose table.
-func printAccessHeader() {
+// With twoLevel, the Result column is L1's and an extra L2 column is added.
+func printAccessHeader(twoLevel bool) {
 	fmt.Println()
+	if twoLevel {
+		fmt.Printf("%5s  %-10s  %-10s  %5s  %6s  %-26s  %-26s  %s\n",
+			"#", "Address", "L1 Tag", "Index", "Offset", "L1 result", "L2 result", "L1 binary (tag | index | offset)")
+		return
+	}
 	fmt.Printf("%5s  %-10s  %-10s  %5s  %6s  %-26s  %s\n",
 		"#", "Address", "Tag", "Index", "Offset", "Result", "Binary (tag | index | offset)")
 }
 
 // printAccess prints one row of the verbose table: the address, its fields,
-// and whether it was a HIT or a MISS.
-func printAccess(c *cache.Cache, number int, r cache.Result) {
-	outcome := "HIT"
-	if !r.Hit {
-		outcome = "MISS"
-		if r.Evicted {
-			outcome = fmt.Sprintf("MISS (evict tag 0x%X)", r.EvictedTag)
-		}
-	}
+// and whether it was a HIT or a MISS. l2Text is the L2 column; it is ""
+// when there is no L2, and then the column is left out.
+func printAccess(c *cache.Cache, number int, r cache.Result, l2Text string) {
+	outcome := outcomeText(r)
 
 	binary := toBinary(r.Tag, c.TagBits) + " | " +
 		toBinary(r.Index, c.IndexBits) + " | " +
@@ -179,8 +254,24 @@ func printAccess(c *cache.Cache, number int, r cache.Result) {
 
 	tagText := fmt.Sprintf("0x%X", r.Tag)
 
+	if l2Text != "" {
+		fmt.Printf("%5d  0x%08X  %-10s  %5d  %6d  %-26s  %-26s  %s\n",
+			number, r.Address, tagText, r.Index, r.Offset, outcome, l2Text, binary)
+		return
+	}
 	fmt.Printf("%5d  0x%08X  %-10s  %5d  %6d  %-26s  %s\n",
 		number, r.Address, tagText, r.Index, r.Offset, outcome, binary)
+}
+
+// outcomeText returns "HIT", "MISS" or "MISS (evict tag 0x..)" for one access.
+func outcomeText(r cache.Result) string {
+	if r.Hit {
+		return "HIT"
+	}
+	if r.Evicted {
+		return fmt.Sprintf("MISS (evict tag 0x%X)", r.EvictedTag)
+	}
+	return "MISS"
 }
 
 // toBinary writes the lowest `width` bits of value as 0s and 1s,
@@ -204,9 +295,9 @@ func toBinary(value uint32, width uint) string {
 }
 
 // printStats prints the final totals of the simulation.
-func printStats(s cache.Stats) {
+func printStats(title string, s cache.Stats) {
 	fmt.Println()
-	fmt.Println("Results")
+	fmt.Println(title)
 	fmt.Printf("  Accesses:   %d\n", s.Accesses)
 	fmt.Printf("  Hits:       %d\n", s.Hits)
 	fmt.Printf("  Misses:     %d\n", s.Misses)
